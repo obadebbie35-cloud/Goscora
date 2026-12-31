@@ -1,0 +1,6 @@
+{
+  "name": "Goscora",
+  "description": "AI-powered football analytics and statistical prediction platform combining SportStatsAPI, Sportmonks, Poisson goal modelling, and Groq AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
