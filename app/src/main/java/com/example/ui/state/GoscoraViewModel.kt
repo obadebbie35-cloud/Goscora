@@ -395,7 +395,7 @@ class GoscoraViewModel(application: Application) : AndroidViewModel(application)
             }
             syncNotice.value = notice
             lastUiTickMs.value = System.currentTimeMillis()
-            if (uiState.value.hasGroqConfigured) {
+            if (!repo.backendUrl.value.isNullOrBlank() || uiState.value.hasGroqConfigured) {
                 viewModelScope.launch { repo.processUpcomingPredictionQueue() }
             }
         } finally {

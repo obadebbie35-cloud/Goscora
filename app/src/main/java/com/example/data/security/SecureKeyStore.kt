@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.model.ApiProvider
 import com.example.data.model.KeySource
+import com.example.data.remote.GoscoraBackendClient
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -48,6 +49,7 @@ class SecureKeyStore(private val context: Context) {
         private val KEY_ADMIN_SALT = stringPreferencesKey("admin_pin_salt")
         private val KEY_ADMIN_HASH = stringPreferencesKey("admin_pin_hash")
         private val KEY_BACKEND_URL = stringPreferencesKey("enc_backend_base_url")
+        private val KEY_BACKEND_DISABLED = booleanPreferencesKey("backend_default_disabled")
 
         private val KEY_ONBOARDING_DONE = booleanPreferencesKey("onboarding_completed")
         private val KEY_AUTO_REFRESH = booleanPreferencesKey("auto_refresh_enabled")
@@ -154,17 +156,35 @@ class SecureKeyStore(private val context: Context) {
 
     suspend fun saveBackendUrl(cleanHttpsUrl: String) {
         val encrypted = encrypt(cleanHttpsUrl.trim().trimEnd('/'))
-        context.goscoraDataStore.edit { it[KEY_BACKEND_URL] = encrypted }
+        context.goscoraDataStore.edit { prefs ->
+            prefs[KEY_BACKEND_URL] = encrypted
+            prefs[KEY_BACKEND_DISABLED] = false
+        }
     }
 
     suspend fun getBackendUrl(): String? {
         val prefs = context.goscoraDataStore.data.first()
-        val enc = prefs[KEY_BACKEND_URL] ?: return null
-        return decrypt(enc)?.trim()?.trimEnd('/')?.takeIf { it.startsWith("https://", ignoreCase = true) }
+        val enc = prefs[KEY_BACKEND_URL]
+        if (!enc.isNullOrBlank()) {
+            val custom = decrypt(enc)?.trim()?.trimEnd('/')?.takeIf { it.startsWith("https://", ignoreCase = true) }
+            if (custom != null) return custom
+        }
+        val disabled = prefs[KEY_BACKEND_DISABLED] ?: false
+        return if (disabled) null else GoscoraBackendClient.DEFAULT_PRODUCTION_BACKEND_URL
     }
 
     suspend fun clearBackendUrl() {
-        context.goscoraDataStore.edit { it.remove(KEY_BACKEND_URL) }
+        context.goscoraDataStore.edit { prefs ->
+            prefs.remove(KEY_BACKEND_URL)
+            prefs[KEY_BACKEND_DISABLED] = true
+        }
+    }
+
+    suspend fun resetBackendToDefault() {
+        context.goscoraDataStore.edit { prefs ->
+            prefs.remove(KEY_BACKEND_URL)
+            prefs[KEY_BACKEND_DISABLED] = false
+        }
     }
 
     // Salted SHA-256 administrator passcode protection (no hardcoded PIN)

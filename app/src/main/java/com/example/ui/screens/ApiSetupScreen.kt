@@ -70,6 +70,7 @@ import com.example.data.model.ApiProvider
 import com.example.data.model.ConnectionState
 import com.example.data.model.ProviderStatusInfo
 import com.example.data.model.ProviderUsageStats
+import com.example.data.remote.GoscoraBackendClient
 import com.example.ui.components.ConnectionStatePill
 import com.example.util.DateTimeUtils
 import com.example.ui.theme.AmberWarning
@@ -575,12 +576,12 @@ private fun BackendProxyCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Production Backend Proxy (Optional)",
+                        text = "Production Backend Proxy",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         color = TextPrimary
                     )
                     Text(
-                        text = "Recommended for multi-user APKs — keeps all API keys server-side.",
+                        text = "Default: ${GoscoraBackendClient.DEFAULT_PRODUCTION_BACKEND_URL} • Keeps all API keys server-side.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -594,7 +595,7 @@ private fun BackendProxyCard(
                 onValueChange = { inputUrl = it },
                 singleLine = true,
                 label = { Text("HTTPS Backend Base URL") },
-                placeholder = { Text("https://goscora-backend.onrender.com") },
+                placeholder = { Text(GoscoraBackendClient.DEFAULT_PRODUCTION_BACKEND_URL) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = EmeraldPrimary,
                     unfocusedBorderColor = NavyBorder,

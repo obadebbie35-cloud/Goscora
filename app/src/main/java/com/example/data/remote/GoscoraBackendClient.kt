@@ -29,6 +29,7 @@ class GoscoraBackendClient(
 ) {
 
     companion object {
+        const val DEFAULT_PRODUCTION_BACKEND_URL = "https://goscora.onrender.com"
         private const val SOURCE_NAME = "Goscora Backend"
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 

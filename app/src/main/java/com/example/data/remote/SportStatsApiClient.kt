@@ -308,17 +308,18 @@ class SportStatsApiClient {
 
             val rawId = obj.optString("id").takeIf { it.isNotBlank() } ?: "${homeName}_${awayName}_$fallbackDateIso"
             val leagueObj = obj.optJSONObject("league") ?: obj.optJSONObject("competition")
-            val competition = leagueObj?.optString("name")?.takeIf { it.isNotBlank() }
+            val rawCompetition = leagueObj?.optString("name")?.takeIf { it.isNotBlank() }
                 ?: obj.optString("league_name").takeIf { it.isNotBlank() }
                 ?: obj.optString("competition_name").takeIf { it.isNotBlank() }
                 ?: "Football Competition"
             val compCode = leagueObj?.optString("id")?.takeIf { it.isNotBlank() }
                 ?: leagueObj?.optString("code")?.takeIf { it.isNotBlank() }
                 ?: obj.optString("league_code").takeIf { it.isNotBlank() }
-            val country = leagueObj?.optString("country")?.takeIf { it.isNotBlank() }
+            val rawCountry = leagueObj?.optString("country")?.takeIf { it.isNotBlank() }
                 ?: obj.optJSONObject("country")?.optString("name")?.takeIf { it.isNotBlank() }
                 ?: obj.optString("country").takeIf { it.isNotBlank() }
                 ?: "International"
+            val (country, competition) = normalizeCountryAndCompetition(rawCountry, rawCompetition)
 
             val dateStr = obj.optString("utc_date").takeIf { it.isNotBlank() }
                 ?: obj.optString("start_date").takeIf { it.isNotBlank() }
@@ -350,7 +351,7 @@ class SportStatsApiClient {
                         ?: awayObj?.optString("image_path")?.takeIf { it.startsWith("https://") },
                     homeScore = homeScore,
                     awayScore = awayScore,
-                    halfTimeScore = obj.optString("half_time_score").takeIf { it.isNotBlank() && it != "null" },
+                    halfTimeScore = cleanHalfTimeScore(obj.optString("half_time_score")),
                     competition = competition,
                     competitionCode = compCode,
                     country = country,
@@ -408,6 +409,27 @@ class SportStatsApiClient {
         else -> MatchStatus.UNKNOWN
     }
 
+    private fun normalizeCountryAndCompetition(rawCountry: String, rawCompetition: String): Pair<String, String> {
+        if (!rawCountry.equals("International", ignoreCase = true)) {
+            return rawCountry to rawCompetition
+        }
+        val match = Regex("^([A-Za-z][A-Za-z\\s\\-']{1,28}):\\s*(.+)$").matchEntire(rawCompetition.trim())
+            ?: return rawCountry to rawCompetition
+        val extractedCountry = match.groupValues[1].trim()
+        val extractedLeague = match.groupValues[2].trim()
+        return if (extractedCountry.isNotBlank() && extractedLeague.isNotBlank()) {
+            extractedCountry to extractedLeague
+        } else {
+            rawCountry to rawCompetition
+        }
+    }
+
+    private fun cleanHalfTimeScore(raw: String?): String? {
+        if (raw.isNullOrBlank() || raw == "null") return null
+        val cleaned = raw.trim().removePrefix("[").removeSuffix("]").trim()
+        return cleaned.takeIf { it.isNotBlank() && it != "null" }
+    }
+
     private fun parseKickoffMs(dateStr: String, timeStr: String?): Long {
         val candidates = listOfNotNull(
             dateStr.takeIf { it.contains("T") || it.contains(" ") },
@@ -417,7 +439,10 @@ class SportStatsApiClient {
         val patterns = listOf(
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
             "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm'Z'",
+            "yyyy-MM-dd'T'HH:mmXXX",
             "yyyy-MM-dd'T'HH:mm:ss",
+            "yyyy-MM-dd'T'HH:mm",
             "yyyy-MM-dd HH:mm:ss",
             "yyyy-MM-dd HH:mm"
         )

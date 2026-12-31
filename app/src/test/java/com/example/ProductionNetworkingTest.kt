@@ -1,9 +1,13 @@
 package com.example
 
+import android.app.Application
+import androidx.test.core.app.ApplicationProvider
 import com.example.data.model.ConnectionState
 import com.example.data.remote.GoscoraBackendClient
 import com.example.data.remote.HttpClientProvider
 import com.example.data.remote.SportStatsApiClient
+import com.example.data.security.SecureKeyStore
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -11,6 +15,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 @RunWith(RobolectricTestRunner::class)
 class ProductionNetworkingTest {
@@ -38,6 +47,26 @@ class ProductionNetworkingTest {
     }
 
     @Test
+    fun defaultProductionBackendUrlIsValidAndUsedOnFirstLaunch() = runBlocking {
+        val (clean, err) = GoscoraBackendClient.validateHttpsBackendUrl(
+            GoscoraBackendClient.DEFAULT_PRODUCTION_BACKEND_URL
+        )
+        assertNull(err)
+        assertEquals("https://goscora.onrender.com", clean)
+
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val keyStore = SecureKeyStore(app)
+        keyStore.resetBackendToDefault()
+        assertEquals("https://goscora.onrender.com", keyStore.getBackendUrl())
+
+        keyStore.clearBackendUrl()
+        assertNull(keyStore.getBackendUrl())
+
+        keyStore.resetBackendToDefault()
+        assertEquals("https://goscora.onrender.com", keyStore.getBackendUrl())
+    }
+
+    @Test
     fun classifiesSportmonksIncludeRestrictionOn400And422() {
         val (s400, _) = HttpClientProvider.classifyHttpCode(
             400,
@@ -52,6 +81,23 @@ class ProductionNetworkingTest {
             """{"message":"include parameter not permitted on your subscription"}"""
         )
         assertEquals(ConnectionState.PLAN_RESTRICTION, s422)
+    }
+
+    @Test
+    fun classifiesNetworkFailuresAndTimeoutsForRetry() {
+        val (offlineState, offlineMsg) = HttpClientProvider.classifyException(
+            UnknownHostException("goscora.onrender.com"),
+            "Goscora Backend"
+        )
+        assertEquals(ConnectionState.ERROR, offlineState)
+        assertTrue(offlineMsg.contains("internet", ignoreCase = true))
+
+        val (timeoutState, timeoutMsg) = HttpClientProvider.classifyException(
+            SocketTimeoutException("Read timed out"),
+            "Goscora Backend"
+        )
+        assertEquals(ConnectionState.UNAVAILABLE, timeoutState)
+        assertTrue(timeoutMsg.contains("timed out", ignoreCase = true))
     }
 
     @Test
@@ -83,5 +129,48 @@ class ProductionNetworkingTest {
         assertEquals(1, parsed[0].awayScore)
         assertEquals("Eredivisie", parsed[0].competition)
         assertTrue(parsed[0].dataSources.contains("Goscora Backend"))
+    }
+
+    @Test
+    fun parsesLiveRenderPayloadFormatWithShortUtcBracketedHalfTimeAndCountryPrefix() {
+        val json = """
+            {
+              "data": [
+                {
+                  "id": "render_101",
+                  "home_team": {"name": "Portmore United", "score": 4},
+                  "away_team": {"name": "Arnett Gardens", "score": 2},
+                  "league": {"id": "l4c", "name": "Jamaica: Premier League", "country": "International"},
+                  "utc_date": "2026-12-31T00:00Z",
+                  "half_time_score": "[4-1]",
+                  "status": "FINISHED"
+                },
+                {
+                  "id": "render_102",
+                  "home_team": {"name": "Sydney FC"},
+                  "away_team": {"name": "Melbourne Victory"},
+                  "league": {"id": "au1", "name": "Australia: A-League", "country": "International"},
+                  "utc_date": "2027-01-01T01:05Z",
+                  "status": "SCHEDULED"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val client = SportStatsApiClient()
+        val parsed = client.parseNormalizedFixturesJson(json, "2026-12-31", "Goscora Backend")
+        assertEquals(2, parsed.size)
+
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        assertEquals(fmt.parse("2026-12-31T00:00Z")?.time, parsed[0].kickoffEpochMs)
+        assertEquals("4-1", parsed[0].halfTimeScore)
+        assertEquals("Jamaica", parsed[0].country)
+        assertEquals("Premier League", parsed[0].competition)
+
+        assertEquals(fmt.parse("2027-01-01T01:05Z")?.time, parsed[1].kickoffEpochMs)
+        assertEquals("Australia", parsed[1].country)
+        assertEquals("A-League", parsed[1].competition)
     }
 }

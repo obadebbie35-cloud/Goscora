@@ -218,7 +218,15 @@ class GoscoraRepository(
         keyStore.clearBackendUrl()
         _backendUrl.value = null
         _backendState.value = ConnectionState.NOT_CONFIGURED
-        _backendMessage.value = "Backend URL removed."
+        _backendMessage.value = "Default backend disabled. Direct admin keys or a custom HTTPS URL can be used."
+    }
+
+    suspend fun resetBackendToDefault() {
+        keyStore.resetBackendToDefault()
+        val url = keyStore.getBackendUrl()
+        _backendUrl.value = url
+        _backendState.value = ConnectionState.NOT_CONFIGURED
+        _backendMessage.value = "Reset to default production backend ($url)."
     }
 
     /** Saves an API key encrypted in AndroidKeyStore WITHOUT falsely marking the provider as connected. */
@@ -573,8 +581,9 @@ class GoscoraRepository(
      */
     suspend fun processUpcomingPredictionQueue() {
         if (_isQueueRunning.value) return
-        val groqKey = keyStore.getApiKey(ApiProvider.GROQ) ?: return
-        if (groqKey.isBlank() || !canQueryProvider(ApiProvider.GROQ, System.currentTimeMillis())) return
+        val hasBackend = !keyStore.getBackendUrl().isNullOrBlank()
+        val groqKey = keyStore.getApiKey(ApiProvider.GROQ)
+        if (!hasBackend && (groqKey.isNullOrBlank() || !canQueryProvider(ApiProvider.GROQ, System.currentTimeMillis()))) return
 
         _isQueueRunning.value = true
         try {
