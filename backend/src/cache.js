@@ -12,10 +12,14 @@ export class TtlCache {
     const entry = this.store.get(key);
     if (!entry) return null;
     if (now >= entry.expiresAt) {
-      this.store.delete(key);
       return null;
     }
     return entry.value;
+  }
+
+  getStale(key) {
+    const entry = this.store.get(key);
+    return entry ? entry.value : null;
   }
 
   set(key, value, ttlMs, now = Date.now()) {

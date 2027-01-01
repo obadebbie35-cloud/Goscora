@@ -92,6 +92,21 @@ export function normalizeSportStatsFixtures(payload, fallbackDateIso) {
     if (!homeName || !awayName) continue;
 
     const leagueObj = obj.league || obj.competition || {};
+    const rawLeagueName = String(leagueObj.name || obj.league_name || obj.competition_name || "Football Competition");
+    const rawCountry = String(leagueObj.country?.name || leagueObj.country || obj.country?.name || obj.country || "International");
+    let finalCountry = rawCountry;
+    let finalLeague = rawLeagueName;
+    if (rawCountry.toLowerCase() === "international") {
+      const m = /^([A-Za-z][A-Za-z\s\-']{1,28}):\s*(.+)$/.exec(rawLeagueName.trim());
+      if (m && m[1] && m[2]) {
+        finalCountry = m[1].trim();
+        finalLeague = m[2].trim();
+      }
+    }
+    const rawHt = obj.half_time_score && obj.half_time_score !== "null"
+      ? String(obj.half_time_score).trim().replace(/^\[/, "").replace(/\]$/, "").trim()
+      : null;
+
     const dateRaw = String(obj.utc_date || obj.start_date || fallbackDateIso);
     const timeRaw = obj.start_time ? String(obj.start_time) : null;
     const utcDate = dateRaw.includes("T") || dateRaw.includes(" ")
@@ -118,14 +133,14 @@ export function normalizeSportStatsFixtures(payload, fallbackDateIso) {
       },
       league: {
         id: String(leagueObj.id || leagueObj.code || obj.league_code || ""),
-        name: String(leagueObj.name || obj.league_name || obj.competition_name || "Football Competition"),
-        country: String(leagueObj.country?.name || leagueObj.country || obj.country?.name || obj.country || "International")
+        name: finalLeague,
+        country: finalCountry
       },
       utc_date: utcDate,
       status: mapSportStatsStatus(obj.status || obj.state),
       minute: obj.minute && obj.minute !== "null" ? String(obj.minute) : null,
       venue: obj.venue && obj.venue !== "null" ? String(obj.venue) : null,
-      half_time_score: obj.half_time_score && obj.half_time_score !== "null" ? String(obj.half_time_score) : null,
+      half_time_score: rawHt || null,
       matchKey: buildMatchKey(dateRaw, homeName, awayName)
     });
   }
@@ -391,21 +406,34 @@ export async function fetchMergedFixturesByDate(dateIso, config, backoff, fetchI
   return { fixtures: mergeFixtures(lists), providersUsed, warnings };
 }
 
+const SPORTSTATS_LIVE_FORBIDDEN_KEY = "sportstats_live_403";
+
 export async function fetchMergedLiveFixtures(config, backoff, fetchImpl = fetch) {
   const today = todayUtcIso();
   const warnings = [];
   const providersUsed = [];
   const lists = [];
 
+  const allowSportStatsLive = backoff.canQuery(SPORTSTATS_LIVE_FORBIDDEN_KEY);
+  const ssPromise = allowSportStatsLive
+    ? fetchSportStats("/soccer/matches/live", config, backoff, fetchImpl)
+    : Promise.resolve({ ok: false, status: 403, fixtures: [], warning: "SportStatsAPI live feed restricted on current plan (cooling down)." });
+
   const [ss, sm] = await Promise.all([
-    fetchSportStats("/soccer/matches/live", config, backoff, fetchImpl),
+    ssPromise,
     fetchSportmonks((inc) => `/livescores?include=${encodeURIComponent(inc)}`, config, backoff, fetchImpl)
   ]);
 
   if (ss.ok) {
+    backoff.recordSuccess(SPORTSTATS_LIVE_FORBIDDEN_KEY);
     providersUsed.push("SportStatsAPI");
     lists.push(normalizeSportStatsFixtures(ss.json, today));
-  } else if (ss.warning) warnings.push(ss.warning);
+  } else {
+    if (ss.status === 403 && allowSportStatsLive) {
+      backoff.recordRateLimit(SPORTSTATS_LIVE_FORBIDDEN_KEY, 600);
+    }
+    if (ss.warning) warnings.push(ss.warning);
+  }
 
   if (sm.ok) {
     providersUsed.push("Sportmonks");

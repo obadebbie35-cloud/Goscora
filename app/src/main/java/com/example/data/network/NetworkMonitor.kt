@@ -33,9 +33,12 @@ class NetworkMonitor(private val context: Context) {
         }
 
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            val usable = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            _isOnline.value = usable
+            // Do not strictly require NET_CAPABILITY_VALIDATED: on Wi-Fi without a SIM card
+            // or behind slow ISP/captive validation probes, Android can keep VALIDATED false
+            // even while direct HTTPS traffic works normally.
+            val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            _isOnline.value = hasInternet
         }
     }
 
@@ -53,7 +56,7 @@ class NetworkMonitor(private val context: Context) {
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
     }
 
     fun hasInternetPermission(): Boolean {

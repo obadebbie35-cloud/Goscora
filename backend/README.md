@@ -22,31 +22,42 @@ Optional:
 - `GROQ_MODEL` (default: `openai/gpt-oss-120b`)
 - `PORT` (default: `8080`)
 
-## Phone-Friendly Deployment on Render (No Computer Needed)
+## Option A — Deploy to Google Cloud Run (Recommended Always-On Option)
+
+If you want to avoid free-tier sleep / 502 cold starts on Render, deploy `backend/` directly to **Google Cloud Run**:
+
+1. Ensure you have a Google Cloud project with **Billing enabled** and the **Cloud Run API** + **Cloud Build API** enabled.
+2. From the project root (with `gcloud` installed and authenticated), run:
+
+```bash
+gcloud run deploy goscora-backend \
+  --source ./backend \
+  --region europe-west1 \
+  --allow-unauthenticated \
+  --port 8080 \
+  --set-env-vars "GROQ_MODEL=openai/gpt-oss-120b" \
+  --set-secrets "SPORTSTATSAPI_KEY=SPORTSTATSAPI_KEY:latest,SPORTMONKS_API_KEY=SPORTMONKS_API_KEY:latest,GROQ_API_KEY=GROQ_API_KEY:latest"
+```
+
+*(Alternatively, set `SPORTSTATSAPI_KEY`, `SPORTMONKS_API_KEY`, and `GROQ_API_KEY` securely in the Cloud Run Console → **Edit & Deploy New Revision → Variables & Secrets**.)*
+
+3. Verify `https://YOUR-CLOUD-RUN-URL/health` returns HTTP 200 with all three providers `true`.
+4. Only **after** Cloud Run is verified end-to-end, update the app's backend URL (in **Settings → Administrator → API Management** or `DEFAULT_PRODUCTION_BACKEND_URL`) and then retire the old Render service.
+
+## Option B — Render Deployment (Already Active)
 
 1. Push this project to a GitHub repository.
-2. Open **https://render.com** in your phone browser and sign in with GitHub.
-3. Tap **New + → Web Service** and choose your Goscora repository.
-4. Set:
+2. Open **https://render.com** and sign in with GitHub.
+3. Choose **New + → Web Service** (or **Blueprint** to auto-read `backend/render.yaml`):
    - **Root Directory:** `backend`
    - **Runtime:** `Node`
    - **Build Command:** `npm --version`
    - **Start Command:** `npm start`
    - **Health Check Path:** `/health`
-   - *(Or tap **New + → Blueprint** to auto-read `backend/render.yaml`.)*
-5. Under **Environment Variables**, add:
-   - `SPORTSTATSAPI_KEY`
-   - `SPORTMONKS_API_KEY`
-   - `GROQ_API_KEY`
-6. Tap **Create Web Service** and wait ~1–2 minutes until status shows **Live**.
-7. Copy your HTTPS URL (for example: `https://goscora-backend.onrender.com`).
-8. Test `https://YOUR-URL/health` in your browser to confirm `providersConfigured` shows `true`.
-9. Open Goscora on your phone → **Settings → Administrator → API Management**, paste the HTTPS URL into **Production Backend Proxy**, and tap **Test Backend**.
-10. Ordinary users do not need to enter any API keys—only your deployed backend URL is used.
+4. Set `SPORTSTATSAPI_KEY`, `SPORTMONKS_API_KEY`, and `GROQ_API_KEY` in Environment Variables.
 
 ## Local Verification
 
 ```bash
-cd backend
-npm test
+node --test backend/test/server.test.js
 ```

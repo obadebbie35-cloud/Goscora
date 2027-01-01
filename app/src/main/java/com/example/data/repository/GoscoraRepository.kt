@@ -344,7 +344,7 @@ class GoscoraRepository(
                 val res = backendClient.fetchFixturesByDate(configuredBackend, dateIso)
                 _backendState.value = res.state
                 _backendMessage.value = res.errorMessage ?: "Synced ${res.data.size} fixtures from backend."
-                val effectiveTtl = if (res.state == ConnectionState.CONNECTED) ttl else 20_000L
+                val effectiveTtl = if (res.state == ConnectionState.CONNECTED) ttl else 5_000L
                 dao.upsertCacheMeta(
                     ApiCacheMetaEntity(
                         cacheKey = cacheKey,
@@ -359,8 +359,8 @@ class GoscoraRepository(
                     if (res.data.isNotEmpty()) {
                         val merged = mergeAndPersistFixtures(res.data)
                         merged.forEach { ensurePredictionAndHistory(it) }
-                        keyStore.setLastExternalSync(System.currentTimeMillis())
                     }
+                    keyStore.setLastExternalSync(System.currentTimeMillis())
                     return null
                 }
                 return res.errorMessage
@@ -435,7 +435,7 @@ class GoscoraRepository(
                 val res = backendClient.fetchLiveMatches(configuredBackend, todayUtc())
                 _backendState.value = res.state
                 _backendMessage.value = res.errorMessage ?: "Synced ${res.data.size} live fixtures from backend."
-                val effectiveTtl = if (res.state == ConnectionState.CONNECTED) TTL_LIVE_MS else 20_000L
+                val effectiveTtl = if (res.state == ConnectionState.CONNECTED) TTL_LIVE_MS else 5_000L
                 dao.upsertCacheMeta(
                     ApiCacheMetaEntity(
                         cacheKey = cacheKey,
@@ -450,8 +450,8 @@ class GoscoraRepository(
                     if (res.data.isNotEmpty()) {
                         val merged = mergeAndPersistFixtures(res.data)
                         merged.forEach { ensurePredictionAndHistory(it) }
-                        keyStore.setLastExternalSync(System.currentTimeMillis())
                     }
+                    keyStore.setLastExternalSync(System.currentTimeMillis())
                     return null
                 }
                 return res.errorMessage
@@ -514,6 +514,31 @@ class GoscoraRepository(
             keyStore.setLastExternalSync(System.currentTimeMillis())
         }
         return notes.takeIf { it.isNotEmpty() && discovered.isEmpty() }?.joinToString(" | ")
+    }
+
+    suspend fun syncLeagues(force: Boolean = false): String? {
+        val now = System.currentTimeMillis()
+        val configuredBackend = keyStore.getBackendUrl() ?: return null
+        val cacheKey = "backend_leagues"
+        val meta = dao.getCacheMeta(cacheKey)
+        if (!force && meta != null && now < meta.expiresAtMs) return null
+        val res = backendClient.fetchLeagues(configuredBackend)
+        val effectiveTtl = if (res.state == ConnectionState.CONNECTED) 3_600_000L else 60_000L
+        dao.upsertCacheMeta(
+            ApiCacheMetaEntity(
+                cacheKey = cacheKey,
+                provider = "Goscora Backend",
+                fetchedAtMs = now,
+                expiresAtMs = now + effectiveTtl,
+                itemCount = res.data.size,
+                lastError = res.errorMessage
+            )
+        )
+        if (res.state == ConnectionState.CONNECTED && res.data.isNotEmpty()) {
+            persistCompetitions(res.data)
+            return null
+        }
+        return res.errorMessage
     }
 
     suspend fun enrichFixtureStats(fixtureId: String) {

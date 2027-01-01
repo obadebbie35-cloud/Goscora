@@ -156,3 +156,114 @@ test("proxies Groq AI commentary cleanly and sanitizes secrets", async () => {
   assert.ok(!scrubbed.includes("groq_test_key_777"));
   assert.ok(!scrubbed.includes("xyz123"));
 });
+
+test("supports HEAD /health and OPTIONS CORS preflight", async () => {
+  const base = await startTestServer({
+    SPORTSTATSAPI_KEY: "ss_secret_token_123",
+    SPORTMONKS_API_KEY: "sm_secret_token_456"
+  });
+
+  const headRes = await fetch(`${base}/health`, { method: "HEAD" });
+  assert.equal(headRes.status, 200);
+  const headText = await headRes.text();
+  assert.equal(headText, "");
+  assert.equal(headRes.headers.get("access-control-allow-origin"), "*");
+
+  const optRes = await fetch(`${base}/fixtures`, { method: "OPTIONS" });
+  assert.equal(optRes.status, 204);
+  assert.equal(optRes.headers.get("access-control-allow-origin"), "*");
+  assert.ok((optRes.headers.get("access-control-allow-methods") || "").includes("HEAD"));
+});
+
+test("serves stale cached fixtures with meta.stale when upstream later returns 502", async () => {
+  let failUpstream = false;
+  const mockFetch = async (url) => {
+    if (failUpstream) {
+      return new Response("upstream down", { status: 502 });
+    }
+    if (url.includes("api.sportstatsapi.com")) {
+      return new Response(JSON.stringify({
+        data: [{
+          id: "st1",
+          home_team: { name: "Arsenal", score: 1 },
+          away_team: { name: "Liverpool", score: 1 },
+          league: { id: "pl", name: "England: Premier League", country: "International" },
+          utc_date: "2027-01-01T15:00Z",
+          half_time_score: "[1-0]",
+          status: "LIVE"
+        }]
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ data: [] }), { status: 200 });
+  };
+
+  const config = loadConfig({
+    PORT: "0",
+    SPORTSTATSAPI_KEY: "ss_test_key_stale",
+    SPORTMONKS_API_KEY: "sm_test_key_stale"
+  });
+  config.ttl.todayMs = 15;
+  server = createGoscoraServer({ config, fetchImpl: mockFetch });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  const today = new Date().toISOString().slice(0, 10);
+
+  const first = await fetch(`${base}/fixtures?date=${today}`).then((r) => r.json());
+  assert.equal(first.data.length, 1);
+  assert.equal(first.meta.stale, false);
+  assert.equal(first.data[0].league.country, "England");
+  assert.equal(first.data[0].league.name, "Premier League");
+  assert.equal(first.data[0].half_time_score, "1-0");
+
+  await new Promise((r) => setTimeout(r, 30));
+  failUpstream = true;
+
+  const secondRes = await fetch(`${base}/fixtures?date=${today}`);
+  assert.equal(secondRes.status, 200);
+  const second = await secondRes.json();
+  assert.equal(second.data.length, 1);
+  assert.equal(second.meta.stale, true);
+  assert.equal(second.meta.cached, true);
+  assert.ok(second.meta.warnings.length > 0);
+});
+
+test("cools down SportStatsAPI live endpoint after HTTP 403 while keeping Sportmonks active", async () => {
+  let ssLiveCalls = 0;
+  let smLiveCalls = 0;
+  const mockFetch = async (url) => {
+    if (url.includes("api.sportstatsapi.com/api/v1/soccer/matches/live")) {
+      ssLiveCalls += 1;
+      return new Response(JSON.stringify({ message: "Forbidden" }), { status: 403 });
+    }
+    if (url.includes("api.sportmonks.com/v3/football/livescores")) {
+      smLiveCalls += 1;
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const config = loadConfig({
+    PORT: "0",
+    SPORTSTATSAPI_KEY: "ss_test_key_403",
+    SPORTMONKS_API_KEY: "sm_test_key_ok"
+  });
+  config.ttl.liveMs = 15;
+  server = createGoscoraServer({ config, fetchImpl: mockFetch });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  const first = await fetch(`${base}/livescores`).then((r) => r.json());
+  assert.deepEqual(first.meta.providersUsed, ["Sportmonks"]);
+  assert.equal(ssLiveCalls, 1);
+  assert.equal(smLiveCalls, 1);
+
+  await new Promise((r) => setTimeout(r, 30));
+
+  const second = await fetch(`${base}/livescores`).then((r) => r.json());
+  assert.deepEqual(second.meta.providersUsed, ["Sportmonks"]);
+  assert.equal(ssLiveCalls, 1); // Still cooled down — not hammered again!
+  assert.equal(smLiveCalls, 2);
+});
+

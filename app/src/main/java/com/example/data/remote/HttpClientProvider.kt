@@ -6,22 +6,29 @@ import com.example.data.model.ConnectionState
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import java.io.IOException
+import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 
 object HttpClientProvider {
     private const val LOG_TAG = "GoscoraNet"
 
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
-            .callTimeout(55, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
     }
+
+    fun isRetryableHttpCode(code: Int): Boolean = code == 502 || code == 503 || code == 504 || code == 408
+
+    fun isRetryableException(e: Throwable): Boolean =
+        e is SocketTimeoutException || e is ConnectException || (e is IOException && e !is UnknownHostException && e !is SSLException)
 
     /**
      * Emits sanitized diagnostic logs strictly in debug builds (never in release APKs).
@@ -57,15 +64,19 @@ object HttpClientProvider {
             code == 401 -> ConnectionState.INVALID_KEY to "Invalid API key rejected by $providerName."
             code == 403 -> ConnectionState.AUTH_FAILED to "Authentication failed or access denied by $providerName."
             code == 429 -> ConnectionState.RATE_LIMITED to "Request limit reached for $providerName. Backing off automatically."
+            code == 502 || code == 503 || code == 504 ->
+                ConnectionState.UNAVAILABLE to "$providerName is waking up or temporarily unavailable (HTTP $code). Please retry."
             code in 500..599 -> ConnectionState.UNAVAILABLE to "$providerName is temporarily unavailable (HTTP $code)."
             else -> ConnectionState.ERROR to "Unexpected response from $providerName (HTTP $code)."
         }
     }
 
     fun classifyException(e: Throwable, providerName: String): Pair<ConnectionState, String> = when (e) {
-        is UnknownHostException -> ConnectionState.ERROR to "Unable to reach $providerName. Check your internet connection."
-        is SocketTimeoutException -> ConnectionState.UNAVAILABLE to "Connection to $providerName timed out. Please try again."
-        is IOException -> ConnectionState.ERROR to "Network error while contacting $providerName."
+        is UnknownHostException -> ConnectionState.ERROR to "Unable to reach $providerName. Check your Wi-Fi or mobile internet."
+        is SocketTimeoutException -> ConnectionState.UNAVAILABLE to "Connection to $providerName timed out. Tap Retry to reconnect."
+        is SSLException -> ConnectionState.ERROR to "Secure HTTPS handshake failed while contacting $providerName."
+        is ConnectException -> ConnectionState.UNAVAILABLE to "Could not reach $providerName right now. Tap Retry shortly."
+        is IOException -> ConnectionState.ERROR to "Network error while contacting $providerName. Tap Retry to reconnect."
         else -> ConnectionState.ERROR to "Unable to connect to $providerName."
     }
 

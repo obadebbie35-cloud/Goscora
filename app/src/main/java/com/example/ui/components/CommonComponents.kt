@@ -295,10 +295,10 @@ fun LastUpdatedStrip(
                 )
                 Column {
                     Text(
-                        text = if (lastExternalSyncMs > 0L) {
-                            "Data synced ${DateTimeUtils.formatRelativeAgo(lastExternalSyncMs, nowMs)} (cached)"
-                        } else {
-                            "Waiting for first live provider sync"
+                        text = when {
+                            isRefreshing && lastExternalSyncMs <= 0L -> "Syncing live football data..."
+                            lastExternalSyncMs > 0L -> "Data synced ${DateTimeUtils.formatRelativeAgo(lastExternalSyncMs, nowMs)} (cached)"
+                            else -> "Tap Refresh to sync live football data"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = TextPrimary,

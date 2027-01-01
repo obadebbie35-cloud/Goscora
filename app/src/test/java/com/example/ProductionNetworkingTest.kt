@@ -7,19 +7,24 @@ import com.example.data.remote.GoscoraBackendClient
 import com.example.data.remote.HttpClientProvider
 import com.example.data.remote.SportStatsApiClient
 import com.example.data.security.SecureKeyStore
+import com.example.util.DateTimeUtils
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import java.io.IOException
+import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import javax.net.ssl.SSLException
 
 @RunWith(RobolectricTestRunner::class)
 class ProductionNetworkingTest {
@@ -173,4 +178,33 @@ class ProductionNetworkingTest {
         assertEquals("Australia", parsed[1].country)
         assertEquals("A-League", parsed[1].competition)
     }
+
+    @Test
+    fun retryHelpersClassifyTransientFailuresAccurately() {
+        assertTrue(HttpClientProvider.isRetryableHttpCode(502))
+        assertTrue(HttpClientProvider.isRetryableHttpCode(503))
+        assertTrue(HttpClientProvider.isRetryableHttpCode(504))
+        assertTrue(HttpClientProvider.isRetryableHttpCode(408))
+        assertFalse(HttpClientProvider.isRetryableHttpCode(400))
+        assertFalse(HttpClientProvider.isRetryableHttpCode(401))
+        assertFalse(HttpClientProvider.isRetryableHttpCode(403))
+        assertFalse(HttpClientProvider.isRetryableHttpCode(404))
+
+        assertTrue(HttpClientProvider.isRetryableException(SocketTimeoutException("Read timed out")))
+        assertTrue(HttpClientProvider.isRetryableException(ConnectException("Failed to connect")))
+        assertTrue(HttpClientProvider.isRetryableException(IOException("Connection reset")))
+        assertFalse(HttpClientProvider.isRetryableException(UnknownHostException("no host")))
+        assertFalse(HttpClientProvider.isRetryableException(SSLException("handshake failed")))
+    }
+
+    @Test
+    fun formatsKickoffTimeInNigeriaLagosTimezone() {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val kickoffUtc = fmt.parse("2027-01-01T15:00Z")!!.time
+        assertEquals("16:00", DateTimeUtils.formatKickoffTime(kickoffUtc, "Africa/Lagos"))
+        assertTrue(DateTimeUtils.commonTimezones.contains("Africa/Lagos"))
+    }
 }
+

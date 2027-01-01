@@ -16,6 +16,8 @@ import com.example.data.model.MarketCategory
 import com.example.data.model.PredictionHistoryEntry
 import com.example.data.model.ProviderStatusInfo
 import com.example.data.model.ProviderUsageStats
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -297,12 +299,17 @@ class GoscoraViewModel(application: Application) : AndroidViewModel(application)
 
                 if (state.hasAnyDataProvider && !isRefreshing.value) {
                     val cycle = uiRefreshCount.value
-                    if (state.selectedDateScope == DateScope.LIVE && cycle % 6 == 0) {
+                    if (syncNotice.value != null && state.isOnline && cycle % 3 == 0) {
+                        // Fast automatic recovery (every 15s) after a transient wake-up / network error
+                        syncCurrentScope(force = true)
+                    } else if (state.selectedDateScope == DateScope.LIVE && cycle % 6 == 0) {
                         // Uses efficient Sportmonks /livescores/latest endpoint
                         repo.syncLiveFixtures(force = false, useLatestEndpoint = true)
                     } else if (cycle % 24 == 0) {
                         repo.syncFixturesForDate(targetDateForScope(state.selectedDateScope, state.customDateIso), force = false)
-                        if (state.hasGroqConfigured) repo.processUpcomingPredictionQueue()
+                        if (!repo.backendUrl.value.isNullOrBlank() || state.hasGroqConfigured) {
+                            repo.processUpcomingPredictionQueue()
+                        }
                     }
                 }
             }
@@ -377,20 +384,24 @@ class GoscoraViewModel(application: Application) : AndroidViewModel(application)
                 DateScope.YESTERDAY -> repo.syncFixturesForDate(repo.dateOffsetUtc(-1), force = force)
                 DateScope.TOMORROW -> repo.syncFixturesForDate(repo.dateOffsetUtc(1), force = force)
                 DateScope.CUSTOM -> repo.syncFixturesForDate(cur.customDateIso.ifBlank { repo.todayUtc() }, force = force)
-                DateScope.TODAY -> {
-                    val liveErr = repo.syncLiveFixtures(force = force, useLatestEndpoint = false)
-                    val todayErr = repo.syncFixturesForDate(repo.todayUtc(), force = force)
+                DateScope.TODAY -> coroutineScope {
+                    val leaguesJob = async { repo.syncLeagues(force = false) }
+                    val liveJob = async { repo.syncLiveFixtures(force = force, useLatestEndpoint = false) }
+                    val todayJob = async { repo.syncFixturesForDate(repo.todayUtc(), force = force) }
+                    leaguesJob.await()
+                    val liveErr = liveJob.await()
+                    val todayErr = todayJob.await()
                     todayErr ?: liveErr
                 }
-                DateScope.UPCOMING -> {
-                    val e0 = repo.syncFixturesForDate(repo.todayUtc(), force = force)
-                    val e1 = repo.syncFixturesForDate(repo.dateOffsetUtc(1), force = force)
-                    e0 ?: e1
+                DateScope.UPCOMING -> coroutineScope {
+                    val d0 = async { repo.syncFixturesForDate(repo.todayUtc(), force = force) }
+                    val d1 = async { repo.syncFixturesForDate(repo.dateOffsetUtc(1), force = force) }
+                    d0.await() ?: d1.await()
                 }
-                DateScope.COMPLETED -> {
-                    val e0 = repo.syncFixturesForDate(repo.dateOffsetUtc(-1), force = force)
-                    val e1 = repo.syncFixturesForDate(repo.todayUtc(), force = force)
-                    e0 ?: e1
+                DateScope.COMPLETED -> coroutineScope {
+                    val d0 = async { repo.syncFixturesForDate(repo.dateOffsetUtc(-1), force = force) }
+                    val d1 = async { repo.syncFixturesForDate(repo.todayUtc(), force = force) }
+                    d0.await() ?: d1.await()
                 }
             }
             syncNotice.value = notice

@@ -253,6 +253,7 @@ fun GoscoraNavRoot(
                                 onSelectMarket = viewModel::selectMarketTab,
                                 onSelectConfidence = viewModel::selectConfidenceFilter,
                                 onGenerateAi = viewModel::generateAiAnalysis,
+                                onManualRefresh = viewModel::manualRefresh,
                                 onMatchClick = openMatchDetail
                             )
                         }

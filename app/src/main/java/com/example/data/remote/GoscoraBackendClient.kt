@@ -3,8 +3,10 @@ package com.example.data.remote
 import com.example.data.model.ConnectionState
 import com.example.data.model.ConnectionTestResult
 import com.example.data.model.FixtureItem
+import com.example.data.model.LeagueSummary
 import com.example.data.model.MatchPrediction
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -15,14 +17,13 @@ import org.json.JSONObject
 import java.util.Locale
 
 /**
- * Optional production HTTPS backend proxy client.
- *
- * When a deployed backend server (holding SPORTSTATSAPI_KEY, SPORTMONKS_API_KEY, and GROQ_API_KEY
- * server-side) is configured by an administrator, Goscora fetches fixtures, live matches, and AI
- * explanations directly from that HTTPS backend with zero secret keys stored on the phone.
+ * Production HTTPS backend proxy client.
  *
  * Strictly rejects http://, localhost, 127.0.0.1, 10.0.2.2, and private IP hosts so a production
  * APK can never accidentally call a developer preview or local loopback address.
+ *
+ * Includes bounded automatic retry with backoff for transient cold-start responses (HTTP 502/503/504)
+ * and brief Wi-Fi/connection resets.
  */
 class GoscoraBackendClient(
     private val sportStatsParser: SportStatsApiClient = SportStatsApiClient()
@@ -31,6 +32,9 @@ class GoscoraBackendClient(
     companion object {
         const val DEFAULT_PRODUCTION_BACKEND_URL = "https://goscora.onrender.com"
         private const val SOURCE_NAME = "Goscora Backend"
+        private const val USER_AGENT = "GoscoraAndroid/1.0"
+        private const val MAX_TRANSIENT_RETRIES = 2
+        private const val RETRY_BASE_DELAY_MS = 1_500L
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         private val BLOCKED_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "10.0.2.2", "::1")
@@ -77,50 +81,118 @@ class GoscoraBackendClient(
         val errorMessage: String? = null
     )
 
+    private data class RawHttpOutcome(
+        val code: Int,
+        val body: String,
+        val exception: Throwable? = null
+    )
+
+    private suspend fun executeWithRetry(request: Request, label: String): RawHttpOutcome {
+        var lastOutcome = RawHttpOutcome(0, "")
+        for (attempt in 0..MAX_TRANSIENT_RETRIES) {
+            try {
+                HttpClientProvider.client.newCall(request).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    HttpClientProvider.debugLog("Backend", "${request.method} $label -> HTTP ${resp.code} (${body.length} bytes, attempt ${attempt + 1})")
+                    lastOutcome = RawHttpOutcome(resp.code, body)
+                    if (resp.isSuccessful || !HttpClientProvider.isRetryableHttpCode(resp.code) || attempt == MAX_TRANSIENT_RETRIES) {
+                        return lastOutcome
+                    }
+                }
+            } catch (e: Exception) {
+                HttpClientProvider.debugLog("Backend", "${request.method} $label failed: ${e.javaClass.simpleName} (attempt ${attempt + 1})")
+                lastOutcome = RawHttpOutcome(0, "", e)
+                if (!HttpClientProvider.isRetryableException(e) || attempt == MAX_TRANSIENT_RETRIES) {
+                    return lastOutcome
+                }
+            }
+            delay(RETRY_BASE_DELAY_MS * (attempt + 1))
+        }
+        return lastOutcome
+    }
+
     suspend fun testHealth(baseUrl: String): ConnectionTestResult = withContext(Dispatchers.IO) {
         val (cleanUrl, err) = validateHttpsBackendUrl(baseUrl)
         if (cleanUrl == null) {
             return@withContext ConnectionTestResult(ConnectionState.ERROR, err ?: "Invalid backend URL.")
         }
-        val url = "$cleanUrl/health"
-        try {
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                HttpClientProvider.debugLog("Backend", "GET /health -> HTTP ${resp.code}")
-                if (!resp.isSuccessful) {
-                    val (state, msg) = HttpClientProvider.classifyHttpCode(resp.code, SOURCE_NAME, body)
-                    return@withContext ConnectionTestResult(state, msg)
-                }
-                val summary = runCatching {
-                    val obj = JSONObject(body)
-                    val prov = obj.optJSONObject("providersConfigured")
-                    if (prov != null) {
-                        val active = buildList {
-                            if (prov.optBoolean("sportStatsApi")) add("SportStatsAPI")
-                            if (prov.optBoolean("sportmonks")) add("Sportmonks")
-                            if (prov.optBoolean("groqAi")) add("Groq AI")
-                        }
-                        if (active.isEmpty()) {
-                            "Backend online, but no provider keys are set on the server yet."
-                        } else {
-                            "Connected ($cleanUrl). Ready: ${active.joinToString(", ")}."
-                        }
-                    } else {
-                        "Connected to production backend ($cleanUrl)."
-                    }
-                }.getOrDefault("Connected to production backend ($cleanUrl).")
-                ConnectionTestResult(ConnectionState.CONNECTED, summary)
-            }
-        } catch (e: Exception) {
-            HttpClientProvider.debugLog("Backend", "GET /health failed: ${e.javaClass.simpleName}")
-            val (state, msg) = HttpClientProvider.classifyException(e, SOURCE_NAME)
-            ConnectionTestResult(state, msg)
+        val req = Request.Builder()
+            .url("$cleanUrl/health")
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val outcome = executeWithRetry(req, "/health")
+        if (outcome.exception != null) {
+            val (state, msg) = HttpClientProvider.classifyException(outcome.exception, SOURCE_NAME)
+            return@withContext ConnectionTestResult(state, msg)
         }
+        if (outcome.code !in 200..299) {
+            val (state, msg) = HttpClientProvider.classifyHttpCode(outcome.code, SOURCE_NAME, outcome.body)
+            return@withContext ConnectionTestResult(state, msg)
+        }
+        val summary = runCatching {
+            val obj = JSONObject(outcome.body)
+            val prov = obj.optJSONObject("providersConfigured")
+            if (prov != null) {
+                val active = buildList {
+                    if (prov.optBoolean("sportStatsApi")) add("SportStatsAPI")
+                    if (prov.optBoolean("sportmonks")) add("Sportmonks")
+                    if (prov.optBoolean("groqAi")) add("Groq AI")
+                }
+                if (active.isEmpty()) {
+                    "Backend online, but no provider keys are set on the server yet."
+                } else {
+                    "Connected ($cleanUrl). Ready: ${active.joinToString(", ")}."
+                }
+            } else {
+                "Connected to production backend ($cleanUrl)."
+            }
+        }.getOrDefault("Connected to production backend ($cleanUrl).")
+        ConnectionTestResult(ConnectionState.CONNECTED, summary)
+    }
+
+    suspend fun fetchLeagues(baseUrl: String): BackendFetchOutcome<List<LeagueSummary>> = withContext(Dispatchers.IO) {
+        val (cleanUrl, err) = validateHttpsBackendUrl(baseUrl)
+        if (cleanUrl == null) {
+            return@withContext BackendFetchOutcome(emptyList(), ConnectionState.ERROR, err)
+        }
+        val req = Request.Builder()
+            .url("$cleanUrl/leagues")
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val outcome = executeWithRetry(req, "/leagues")
+        if (outcome.exception != null) {
+            val (state, msg) = HttpClientProvider.classifyException(outcome.exception, SOURCE_NAME)
+            return@withContext BackendFetchOutcome(emptyList(), state, msg)
+        }
+        if (outcome.code !in 200..299) {
+            val (state, msg) = HttpClientProvider.classifyHttpCode(outcome.code, SOURCE_NAME, outcome.body)
+            return@withContext BackendFetchOutcome(emptyList(), state, msg)
+        }
+        val leagues = runCatching {
+            val root = JSONObject(outcome.body)
+            val arr = root.optJSONArray("data") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val id = obj.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    add(
+                        LeagueSummary(
+                            id = id,
+                            name = obj.optString("name").ifBlank { "League $id" },
+                            country = obj.optString("country").ifBlank { "International" },
+                            provider = obj.optString("provider").ifBlank { SOURCE_NAME }
+                        )
+                    )
+                }
+            }
+        }.getOrElse {
+            return@withContext BackendFetchOutcome(emptyList(), ConnectionState.ERROR, "Backend returned an unreadable leagues payload.")
+        }
+        BackendFetchOutcome(leagues, ConnectionState.CONNECTED)
     }
 
     suspend fun fetchFixturesByDate(
@@ -150,42 +222,38 @@ class GoscoraBackendClient(
         executeFixturesGet("$cleanUrl/livescores", todayIso, "/livescores")
     }
 
-    private fun executeFixturesGet(
+    private suspend fun executeFixturesGet(
         url: String,
         fallbackDateIso: String,
         pathLabel: String
     ): BackendFetchOutcome<List<FixtureItem>> {
-        return try {
-            val req = Request.Builder()
-                .url(url)
-                .header("Accept", "application/json")
-                .get()
-                .build()
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string().orEmpty()
-                HttpClientProvider.debugLog("Backend", "GET $pathLabel -> HTTP ${resp.code} (${body.length} bytes)")
-                if (!resp.isSuccessful) {
-                    val (state, msg) = HttpClientProvider.classifyHttpCode(resp.code, SOURCE_NAME, body)
-                    return BackendFetchOutcome(emptyList(), state, msg)
-                }
-                val parsed = runCatching {
-                    sportStatsParser.parseNormalizedFixturesJson(body, fallbackDateIso, SOURCE_NAME)
-                }.getOrElse { e ->
-                    HttpClientProvider.debugLog("Backend", "JSON parse error on $pathLabel: ${e.message}")
-                    return BackendFetchOutcome(
-                        emptyList(),
-                        ConnectionState.ERROR,
-                        "Backend returned an unreadable fixtures payload."
-                    )
-                }
-                HttpClientProvider.debugLog("Backend", "GET $pathLabel parsed ${parsed.size} fixtures")
-                BackendFetchOutcome(parsed, ConnectionState.CONNECTED)
-            }
-        } catch (e: Exception) {
-            HttpClientProvider.debugLog("Backend", "GET $pathLabel failed: ${e.javaClass.simpleName}")
-            val (state, msg) = HttpClientProvider.classifyException(e, SOURCE_NAME)
-            BackendFetchOutcome(emptyList(), state, msg)
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        val outcome = executeWithRetry(req, pathLabel)
+        if (outcome.exception != null) {
+            val (state, msg) = HttpClientProvider.classifyException(outcome.exception, SOURCE_NAME)
+            return BackendFetchOutcome(emptyList(), state, msg)
         }
+        if (outcome.code !in 200..299) {
+            val (state, msg) = HttpClientProvider.classifyHttpCode(outcome.code, SOURCE_NAME, outcome.body)
+            return BackendFetchOutcome(emptyList(), state, msg)
+        }
+        val parsed = runCatching {
+            sportStatsParser.parseNormalizedFixturesJson(outcome.body, fallbackDateIso, SOURCE_NAME)
+        }.getOrElse { e ->
+            HttpClientProvider.debugLog("Backend", "JSON parse error on $pathLabel: ${e.message}")
+            return BackendFetchOutcome(
+                emptyList(),
+                ConnectionState.ERROR,
+                "Backend returned an unreadable fixtures payload."
+            )
+        }
+        HttpClientProvider.debugLog("Backend", "GET $pathLabel parsed ${parsed.size} fixtures")
+        return BackendFetchOutcome(parsed, ConnectionState.CONNECTED)
     }
 
     suspend fun analyzeMatch(
@@ -197,68 +265,66 @@ class GoscoraBackendClient(
         if (cleanUrl == null) {
             return@withContext Result.failure(IllegalStateException(err ?: "Invalid backend URL."))
         }
-        try {
-            val payload = JSONObject().apply {
-                put("fixtureId", fixture.stableId)
-                put("homeTeam", fixture.homeTeam)
-                put("awayTeam", fixture.awayTeam)
-                put("competition", fixture.competition)
-                put("country", fixture.country)
-                put("dateIso", fixture.dateIso)
-                put("homeXg", prediction.homeXg)
-                put("awayXg", prediction.awayXg)
-                put("homeWinProb", prediction.homeWinProb)
-                put("drawProb", prediction.drawProb)
-                put("awayWinProb", prediction.awayWinProb)
-                put("over25Prob", prediction.over25Prob)
-                put("under25Prob", prediction.under25Prob)
-                put("bttsYesProb", prediction.bttsYesProb)
-                put("bttsNoProb", prediction.bttsNoProb)
-                put("dc1XProb", prediction.dc1XProb)
-                put("dcX2Prob", prediction.dcX2Prob)
-                put("dc12Prob", prediction.dc12Prob)
-                put("confidence", prediction.confidence.label)
-                put("dataCompletenessPct", prediction.dataCompletenessPct)
-            }
-            val req = Request.Builder()
-                .url("$cleanUrl/predictions/analyze")
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .post(payload.toString().toRequestBody(JSON_MEDIA))
-                .build()
+        val payload = JSONObject().apply {
+            put("fixtureId", fixture.stableId)
+            put("homeTeam", fixture.homeTeam)
+            put("awayTeam", fixture.awayTeam)
+            put("competition", fixture.competition)
+            put("country", fixture.country)
+            put("dateIso", fixture.dateIso)
+            put("homeXg", prediction.homeXg)
+            put("awayXg", prediction.awayXg)
+            put("homeWinProb", prediction.homeWinProb)
+            put("drawProb", prediction.drawProb)
+            put("awayWinProb", prediction.awayWinProb)
+            put("over25Prob", prediction.over25Prob)
+            put("under25Prob", prediction.under25Prob)
+            put("bttsYesProb", prediction.bttsYesProb)
+            put("bttsNoProb", prediction.bttsNoProb)
+            put("dc1XProb", prediction.dc1XProb)
+            put("dcX2Prob", prediction.dcX2Prob)
+            put("dc12Prob", prediction.dc12Prob)
+            put("confidence", prediction.confidence.label)
+            put("dataCompletenessPct", prediction.dataCompletenessPct)
+        }
+        val req = Request.Builder()
+            .url("$cleanUrl/predictions/analyze")
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
 
-            HttpClientProvider.client.newCall(req).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                HttpClientProvider.debugLog("Backend", "POST /predictions/analyze -> HTTP ${resp.code}")
-                if (!resp.isSuccessful) {
-                    val (_, msg) = HttpClientProvider.classifyHttpCode(resp.code, SOURCE_NAME, raw)
-                    return@withContext Result.failure(IllegalStateException(msg))
-                }
-                val json = JSONObject(raw)
-                val data = json.optJSONObject("data") ?: json
-                val factorsArr = data.optJSONArray("keyFactors") ?: JSONArray()
-                val factors = mutableListOf<String>()
-                for (i in 0 until minOf(factorsArr.length(), 5)) {
-                    val f = factorsArr.optString(i).trim()
-                    if (f.isNotBlank()) factors.add(f)
-                }
-                Result.success(
-                    GroqAiClient.AiAnalysisResult(
-                        summary = data.optString("summary").ifBlank { prediction.statsReasons },
-                        matchWinnerReason = data.optString("matchWinnerReason"),
-                        goalsReason = data.optString("goalsReason"),
-                        bttsReason = data.optString("bttsReason"),
-                        doubleChanceReason = data.optString("doubleChanceReason"),
-                        keyFactors = factors,
-                        upsetRisk = data.optString("upsetRisk"),
-                        model = data.optString("model").ifBlank { GroqAiClient.MODEL }
-                    )
-                )
+        val outcome = executeWithRetry(req, "/predictions/analyze")
+        if (outcome.exception != null) {
+            val (_, msg) = HttpClientProvider.classifyException(outcome.exception, SOURCE_NAME)
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        if (outcome.code !in 200..299) {
+            val (_, msg) = HttpClientProvider.classifyHttpCode(outcome.code, SOURCE_NAME, outcome.body)
+            return@withContext Result.failure(IllegalStateException(msg))
+        }
+        runCatching {
+            val json = JSONObject(outcome.body)
+            val data = json.optJSONObject("data") ?: json
+            val factorsArr = data.optJSONArray("keyFactors") ?: JSONArray()
+            val factors = mutableListOf<String>()
+            for (i in 0 until minOf(factorsArr.length(), 5)) {
+                val f = factorsArr.optString(i).trim()
+                if (f.isNotBlank()) factors.add(f)
             }
-        } catch (e: Exception) {
-            HttpClientProvider.debugLog("Backend", "POST /predictions/analyze failed: ${e.javaClass.simpleName}")
-            val (_, msg) = HttpClientProvider.classifyException(e, SOURCE_NAME)
-            Result.failure(IllegalStateException(msg))
+            GroqAiClient.AiAnalysisResult(
+                summary = data.optString("summary").ifBlank { prediction.statsReasons },
+                matchWinnerReason = data.optString("matchWinnerReason"),
+                goalsReason = data.optString("goalsReason"),
+                bttsReason = data.optString("bttsReason"),
+                doubleChanceReason = data.optString("doubleChanceReason"),
+                keyFactors = factors,
+                upsetRisk = data.optString("upsetRisk"),
+                model = data.optString("model").ifBlank { GroqAiClient.MODEL }
+            )
+        }.onFailure {
+            HttpClientProvider.debugLog("Backend", "POST /predictions/analyze parse error: ${it.javaClass.simpleName}")
         }
     }
 }

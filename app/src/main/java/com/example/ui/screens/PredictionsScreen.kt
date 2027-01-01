@@ -40,7 +40,9 @@ import com.example.data.model.ConfidenceLevel
 import com.example.data.model.FixtureWithPrediction
 import com.example.data.model.MarketCategory
 import com.example.ui.components.ConfidenceBadge
+import com.example.ui.components.ConnectionStatusBanner
 import com.example.ui.components.HonestEmptyState
+import com.example.ui.components.LoadingFixturesCard
 import com.example.ui.components.ProbabilityRow
 import com.example.ui.state.GoscoraUiState
 import com.example.ui.theme.CyanAccent
@@ -64,6 +66,7 @@ fun PredictionsScreen(
     onSelectMarket: (MarketCategory) -> Unit,
     onSelectConfidence: (ConfidenceLevel?) -> Unit,
     onGenerateAi: (String) -> Unit,
+    onManualRefresh: () -> Unit,
     onMatchClick: (String) -> Unit
 ) {
     val modeledFixtures = uiState.allFixtures
@@ -157,13 +160,44 @@ fun PredictionsScreen(
             }
         }
 
-        if (modeledFixtures.isEmpty()) {
+        if (!uiState.isOnline) {
+            item {
+                ConnectionStatusBanner(
+                    message = "No internet connection. Showing cached predictions until connectivity returns.",
+                    isOffline = true,
+                    isRefreshing = uiState.isRefreshing,
+                    onRetry = onManualRefresh
+                )
+            }
+        } else if (!uiState.syncNotice.isNullOrBlank()) {
+            item {
+                ConnectionStatusBanner(
+                    message = uiState.syncNotice,
+                    isOffline = false,
+                    isRefreshing = uiState.isRefreshing,
+                    onRetry = onManualRefresh
+                )
+            }
+        }
+
+        if (uiState.isRefreshing && modeledFixtures.isEmpty()) {
+            item {
+                LoadingFixturesCard(label = "Loading fixtures and Poisson predictions...")
+            }
+        } else if (modeledFixtures.isEmpty()) {
             item {
                 HonestEmptyState(
                     title = "No Predictions Available Yet",
-                    message = "Predictions appear automatically once upcoming matches are loaded or match your selected confidence filter.",
-                    actionLabel = "Reset Filter",
-                    onAction = { onSelectConfidence(null) },
+                    message = when {
+                        !uiState.isOnline -> "Reconnect to Wi-Fi or mobile data to load football predictions."
+                        !uiState.syncNotice.isNullOrBlank() -> uiState.syncNotice
+                        uiState.selectedConfidenceFilter != null -> "No fixtures match the selected confidence filter."
+                        else -> "Predictions appear automatically as soon as live fixtures finish syncing."
+                    },
+                    actionLabel = if (uiState.selectedConfidenceFilter != null) "Reset Filter" else "Refresh Matches",
+                    onAction = {
+                        if (uiState.selectedConfidenceFilter != null) onSelectConfidence(null) else onManualRefresh()
+                    },
                     showSetupIcon = false
                 )
             }
